@@ -24,7 +24,7 @@ def render_report(decisions: list[Decision], run_date: str, source: str, windows
                   segments: list[dict], provenance: str) -> str:
     css = (PACKAGE_DIR / "assets" / "holotable.css").read_text()
     js = (PACKAGE_DIR / "assets" / "holotable.js").read_text()
-    real = source == "linkedin"
+    real = source in ("linkedin", "bigquery")
 
     treatment = [d for d in decisions if not d.is_control]
     control = [d for d in decisions if d.is_control]
