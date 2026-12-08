@@ -2,7 +2,7 @@
 # Deploy the orchestrator as a Cloud Run Job and schedule it weekly, after the Monday LinkedIn pull.
 # Usage: PROJECT_ID=my-proj REGION=us-central1 OUTPUT_BUCKET=gs://my-bucket/bandit \
 #        LINKEDIN_AD_ACCOUNT_ID=123 BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
-#        BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
+#        CDP_DATASET=my-proj.bandit_cdp ./deploy/deploy.sh
 # SOURCE defaults to bigquery (read the existing snapshot table). SOURCE=linkedin calls the API
 # directly and needs the linkedin-access-token secret.
 set -euo pipefail
@@ -26,7 +26,10 @@ SOURCE="${SOURCE:-bigquery}"
 ENV_VARS="SOURCE=${SOURCE}@LINKEDIN_AD_ACCOUNT_ID=${LINKEDIN_AD_ACCOUNT_ID}@OUTPUT_DIR=${OUTPUT_BUCKET}"
 ENV_VARS+="@LOOKBACK_WINDOWS=${LOOKBACK_WINDOWS:-LAST_7_DAYS,LAST_30_DAYS,LAST_90_DAYS}"
 ENV_VARS+="@CONTROL_PCT=${CONTROL_PCT:-0.15}@POLICY=${POLICY:-rules}"
-if [[ -n "${BQ_DATASET:-}" ]]; then ENV_VARS+="@BQ_DATASET=${BQ_DATASET}"; fi
+: "${CDP_DATASET:?CDP_DATASET (project.dataset) is required: every run is recorded there}"
+ENV_VARS+="@CDP_DATASET=${CDP_DATASET}@CDP_LOCATION=${CDP_LOCATION:-US}@RUN_BY=cloud-run:${JOB}"
+GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+ENV_VARS+="@GIT_SHA=${GIT_SHA}"
 if [[ -n "${BQ_REPORT_TYPE:-}" ]]; then ENV_VARS+="@BQ_REPORT_TYPE=${BQ_REPORT_TYPE}"; fi
 SECRET_ARGS=()
 if [[ "$SOURCE" == "bigquery" ]]; then

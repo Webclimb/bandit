@@ -65,6 +65,12 @@ class RulePolicy:
             ))
         return cls(rules, Bucket(cfg.get("default_bucket", "awareness")))
 
+    def explain(self, rule_id: str) -> str:
+        for rule in self.rules:
+            if rule.id == rule_id:
+                return rule.why or rule.id
+        return f"No rule matched; default bucket {self.default.value}."
+
     def choose(self, f: AccountFeatures) -> tuple[Bucket, str]:
         for rule in self.rules:
             if rule.matches(f):
@@ -105,7 +111,14 @@ class ThompsonPolicy:
             draw = self.rng.betavariate(a + s, b + (n - s))
             if draw > best_draw:
                 best, best_draw = bucket, draw
-        return best, (rule_id if best == rule_bucket else f"thompson:{best.value}")
+        return best, (rule_id if best == rule_bucket else f"thompson:{best.value}:over:{rule_id}")
+
+    def explain(self, rule_id: str) -> str:
+        if rule_id.startswith("thompson:"):
+            _, bucket, _, base = rule_id.split(":", 3)
+            return (f"Bandit sampled {bucket} over the rules' choice ({base}) "
+                    f"based on observed outcomes for this segment.")
+        return self.rules.explain(rule_id)
 
 
 def decide(features: list[AccountFeatures], policy, control_pct: float, control_salt: str) -> list[Decision]:
@@ -124,5 +137,6 @@ def decide(features: list[AccountFeatures], policy, control_pct: float, control_
             is_control=in_control(f.account.key, control_pct, control_salt),
             rule_id=rule_id,
             policy=policy.name,
+            reason=policy.explain(rule_id),
         ))
     return decisions
