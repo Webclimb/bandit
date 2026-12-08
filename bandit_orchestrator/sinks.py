@@ -133,8 +133,8 @@ def write_outputs(writer: Writer, decisions: list[Decision], run_date: str, repo
     return paths
 
 
-def write_bigquery(dataset: str, decisions: list[Decision], raw: dict[str, list[dict]], run_date: str) -> None:
-    """Append to <dataset>.decision_log and <dataset>.raw_engagement_snapshots (tables are auto-created)."""
+def write_bigquery(dataset: str, decisions: list[Decision], raw: dict[str, list[dict]] | None, run_date: str) -> None:
+    """Append to <dataset>.decision_log, and to <dataset>.raw_engagement_snapshots when raw is given (tables are auto-created)."""
     from google.cloud import bigquery  # optional dependency, only on GCP
 
     from .source import company_key
@@ -147,7 +147,7 @@ def write_bigquery(dataset: str, decisions: list[Decision], raw: dict[str, list[
     )
     snapshots = [
         {"ingestion_date": run_date, "lookback_window": w, "company_key": company_key(r), **r}
-        for w, rows in raw.items() for r in rows
+        for w, rows in (raw or {}).items() for r in rows
     ]
     for table, rows in (("decision_log", decision_rows(decisions, run_date)), ("raw_engagement_snapshots", snapshots)):
         if rows:

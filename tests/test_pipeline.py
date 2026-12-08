@@ -137,3 +137,60 @@ def test_settings_validation():
         Settings.from_env({"SOURCE": "linkedin"})
     with pytest.raises(ValueError):
         Settings.from_env({"LOOKBACK_WINDOWS": "LAST_90_DAYS"})
+
+
+# --- BigQuery source ---------------------------------------------------------------------
+
+from bandit_orchestrator.source import bigquery_sql, load_bigquery, normalize_window  # noqa: E402
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("LAST_30_DAYS", "LAST_30_DAYS"), ("30", "LAST_30_DAYS"), (7, "LAST_7_DAYS"),
+    ("last 90 days", "LAST_90_DAYS"), ("90d", "LAST_90_DAYS"), ("45", None), (None, None), ("ALL", None),
+])
+def test_normalize_window(raw, expected):
+    assert normalize_window(raw) == expected
+
+
+def test_bigquery_sql_filters_and_rejects_bad_table():
+    sql = bigquery_sql("proj.ds.COMPANIES_INTELLIGENCE_ACCOUNT_PROD", "123", None, True)
+    assert "`proj.ds.COMPANIES_INTELLIGENCE_ACCOUNT_PROD`" in sql
+    assert "account_id = @account_id" in sql and "@report_type" not in sql
+    for col in ("campaign_id", "campaign_group_id", "ad_set_id", "ad_segments_queried"):
+        assert f"NULLIF({col}, '') IS NULL" in sql
+    assert "MAX(snapshot_date)" in sql
+    assert "campaign_id" not in bigquery_sql("p.d.t", None, None, False)
+    with pytest.raises(ValueError):
+        bigquery_sql("p.d.t`; DROP TABLE x; --", None, None, True)
+
+
+class FakeBQ:
+    def __init__(self, rows):
+        self.rows, self.sql, self.job_config = rows, None, None
+
+    def query(self, sql, job_config=None):
+        self.sql, self.job_config = sql, job_config
+        return self
+
+    def result(self):
+        return iter(self.rows)
+
+
+def test_load_bigquery_groups_rows_by_window():
+    base = {"companySize": "SIZE_1001_TO_5000", "organicEngagements": None, "paidEngagements": 70}
+    fake = FakeBQ([
+        {**row("A", "HIGH", 70), **base, "lookback_window": "LAST_7_DAYS"},
+        {**row("A", "MEDIUM", 60), **base, "paidEngagements": 60, "lookback_window": "30"},
+        {**row("A", "LOW", 1), "lookback_window": "LAST_365_DAYS"},  # not requested: ignored
+    ])
+    raw = load_bigquery("p.d.t", ("LAST_7_DAYS", "LAST_30_DAYS"), account_id="123", client=fake)
+    assert [len(raw[w]) for w in ("LAST_7_DAYS", "LAST_30_DAYS")] == [1, 1]
+    assert fake.job_config.query_parameters[0].value == "123"
+    (acct,) = merge_windows(raw)
+    assert build_features(acct).momentum == "SURGING"  # None metrics are read as 0
+
+
+def test_bigquery_source_needs_table():
+    with pytest.raises(ValueError):
+        Settings.from_env({"SOURCE": "bigquery"})
+    assert Settings.from_env({"SOURCE": "bigquery", "BQ_SOURCE_TABLE": "p.d.t"}).bq_account_level_only is True

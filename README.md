@@ -1,7 +1,8 @@
 # Bandit orchestration · V1
 
-Proof of concept for LinkedIn ABM audience orchestration. Each run pulls account engagement from the
-LinkedIn **Company Intelligence API**, groups accounts into segments, and assigns every segment to one
+Proof of concept for LinkedIn ABM audience orchestration. Each run reads account engagement from the
+**Company Intelligence** snapshot table in BigQuery (`COMPANIES_INTELLIGENCE_ACCOUNT_PROD`), or straight
+from the LinkedIn API, groups accounts into segments, and assigns every segment to one
 of three funnel buckets:
 
 | Bucket | Creative | Who lands here (default rules) |
@@ -10,12 +11,13 @@ of three funnel buckets:
 | `mid_funnel` | Case study / document offer | Warm accounts, hot accounts that are cooling, cold accounts spiking this week |
 | `lower_funnel` | "Watch a demo" ad | Hand-raisers (leads, conversions), hot accounts holding or rising, enterprise accounts ramping fast |
 
-A deterministic 15% **control holdout** is never moved, so lift can be measured against it later.
+The job runs **weekly on Mondays**, after the LinkedIn data is pulled. A deterministic 15% **control holdout** is never moved, so lift can be measured against it later.
 
 ## How it works
 
 ```
-Company Intelligence API (7D, 30D, 90D windows)
+BigQuery snapshot table or Company Intelligence API (7D, 30D, 90D windows)
+  → latest snapshot per window, account-wide rows only
   → merge per company (page URL → domain → name)
   → features: size band, engagement tier, 7D-vs-30D momentum, hand-raises, intent score
   → segment = SIZE · TIER · MOMENTUM   (e.g. ENT·HOT·SURGING)
@@ -38,7 +40,7 @@ Marketing can change which segment goes where by editing `config/funnel_rules.js
 - `segments.json`: segment → bucket summary.
 - `audiences/{awareness,mid_funnel,lower_funnel}.csv`: company lists in LinkedIn's company-list upload format, control accounts excluded, highest intent first. Upload these to the three matched audiences in Campaign Manager.
 - `report.html`: self-contained run report in the Holotable design (dark, with a light toggle).
-- Optional BigQuery: appends to `decision_log` and `raw_engagement_snapshots` when `BQ_DATASET` is set (tables match the workflow doc and are auto-created).
+- Optional BigQuery: appends to `decision_log` when `BQ_DATASET` is set, plus `raw_engagement_snapshots` when the source is the API (with `SOURCE=bigquery` the snapshots already exist). Tables are auto-created.
 
 ## Run locally
 
@@ -49,7 +51,21 @@ open out/run_date=*/report.html
 pytest
 ```
 
-Against the real API:
+Against the BigQuery snapshot table (uses your gcloud application-default credentials):
+
+```bash
+SOURCE=bigquery BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
+LINKEDIN_AD_ACCOUNT_ID=123456 python -m bandit_orchestrator.main
+```
+
+`SOURCE=bigquery` takes, for each lookback window, the rows from the latest `snapshot_date`
+(one per company, newest `_ingested_at`). By default it keeps only account-wide rows, where
+`campaign_id`, `campaign_group_id`, `ad_set_id` and `ad_segments_queried` are empty, so campaign-scoped
+pulls don't double count; set `BQ_ACCOUNT_LEVEL_ONLY=false` to turn that off. `LINKEDIN_AD_ACCOUNT_ID`
+filters on `account_id`, and `BQ_REPORT_TYPE` filters on `report_type`. `lookback_window` may be stored
+as `LAST_30_DAYS`, `30` or `30d`.
+
+Against the API directly:
 
 ```bash
 SOURCE=linkedin LINKEDIN_AD_ACCOUNT_ID=123456 LINKEDIN_ACCESS_TOKEN=... python -m bandit_orchestrator.main
@@ -59,13 +75,16 @@ SOURCE=linkedin LINKEDIN_AD_ACCOUNT_ID=123456 LINKEDIN_ACCESS_TOKEN=... python -
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `SOURCE` | `fixture` | `linkedin` to call the API |
-| `LINKEDIN_AD_ACCOUNT_ID` | – | Sponsored account id (required for `linkedin`) |
+| `SOURCE` | `fixture` | `bigquery` to read the snapshot table, `linkedin` to call the API |
+| `BQ_SOURCE_TABLE` | – | `project.dataset.table` of Company Intelligence snapshots (required for `bigquery`) |
+| `BQ_REPORT_TYPE` | – | Optional `report_type` filter |
+| `BQ_ACCOUNT_LEVEL_ONLY` | `true` | Drop rows scoped to a campaign, group, ad set or segment |
+| `LINKEDIN_AD_ACCOUNT_ID` | – | Sponsored account id (required for `linkedin`; filters `account_id` for `bigquery`) |
 | `LINKEDIN_ACCESS_TOKEN` | – | From Secret Manager on GCP |
 | `LINKEDIN_API_VERSION` | `202606` | `companySize`, `industry`, `countryCode` need 202606+ |
 | `LOOKBACK_WINDOWS` | `LAST_7_DAYS,LAST_30_DAYS,LAST_90_DAYS` | Must include 7D and 30D |
 | `OUTPUT_DIR` | `./out` | Local path or `gs://bucket/prefix` |
-| `BQ_DATASET` | – | `project.dataset`; unset skips BigQuery |
+| `BQ_DATASET` | – | `project.dataset` for `decision_log`; unset skips BigQuery writes |
 | `CONTROL_PCT` | `0.15` | Share of accounts held out |
 | `CONTROL_SALT` | `bandit-v1` | Change only to reshuffle the holdout |
 | `POLICY` | `rules` | `thompson` enables the bandit hook (see below) |
@@ -89,11 +108,13 @@ A Cloud Function would only win for a tiny, event-triggered step, which this is 
 
 ```bash
 PROJECT_ID=my-proj REGION=us-central1 OUTPUT_BUCKET=gs://my-bucket/bandit \
-LINKEDIN_AD_ACCOUNT_ID=123456 BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
+LINKEDIN_AD_ACCOUNT_ID=123456 BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
+BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
 ```
 
-Builds from source, deploys the `bandit-orchestrator` job with the token from the
-`linkedin-access-token` secret, and creates a daily Cloud Scheduler trigger. One-time IAM and
+Builds from source, deploys the `bandit-orchestrator` job reading the snapshot table (or, with
+`SOURCE=linkedin`, calling the API with the token from the `linkedin-access-token` secret), and creates
+a weekly Cloud Scheduler trigger: Mondays at 12:00 (`America/Toronto`), after the weekly LinkedIn pull lands in the snapshot table. Override with `SCHEDULE` and `TZ_NAME` if the pull finishes later. One-time IAM and
 secret setup is listed at the top of the script.
 
 ## Bandit hook
@@ -109,7 +130,7 @@ no outcomes yet; V2 reads demo requests and document downloads per segment from 
   with a minimum dwell period so accounts don't churn before ads can work.
 - **Outcomes and the live bandit**: join CRM demo requests and LinkedIn conversions to `decision_log`.
 - **Industry names**: `industry` is kept as a URN; map it to names if segments should split by industry.
-- The Company Intelligence API returns no company id, so accounts are keyed by LinkedIn page URL, then website domain, then name.
+- Neither the API nor the snapshot table has a company id, so accounts are keyed by LinkedIn page URL, then website domain, then name.
 - The Company Intelligence API is a private LinkedIn API; the ad account needs access to it.
 
 Data in `fixtures/` is synthetic (`scripts/make_sample_data.py`), not real companies.
