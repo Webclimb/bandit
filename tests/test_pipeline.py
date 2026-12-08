@@ -193,4 +193,5 @@ def test_load_bigquery_groups_rows_by_window():
 def test_bigquery_source_needs_table():
     with pytest.raises(ValueError):
         Settings.from_env({"SOURCE": "bigquery"})
-    assert Settings.from_env({"SOURCE": "bigquery", "BQ_SOURCE_TABLE": "p.d.t"}).bq_account_level_only is True
+    assert Settings.from_env({"SOURCE": "bigquery", "BQ_SOURCE_TABLE": "p.d.t",
+                              "CDP_DATASET": "p.cdp"}).bq_account_level_only is True

@@ -43,11 +43,15 @@ class Writer:
         return str(path)
 
 
-def decision_rows(decisions: list[Decision], run_date: str) -> list[dict]:
+def decision_rows(decisions: list[Decision], run_date: str, run_id: str = "") -> list[dict]:
+    """One row per account; columns match the CDP decision_log table."""
+    from .cdp import window_metrics_json
+
     rows = []
     for d in decisions:
         f, a = d.features, d.features.account
         rows.append({
+            "run_id": run_id,
             "run_date": run_date,
             "company_key": a.key,
             "company_name": a.name,
@@ -62,11 +66,16 @@ def decision_rows(decisions: list[Decision], run_date: str) -> list[dict]:
             "velocity_7_30": f.velocity_7_30,
             "hand_raises": f.hand_raises,
             "intent_score": f.intent_score,
+            "window_metrics": window_metrics_json(d),
             "segment": d.segment,
             "bucket": d.bucket.value,
+            "previous_bucket": d.previous_bucket.value if d.previous_bucket else None,
+            "bucket_changed": None if d.previous_bucket is None else d.previous_bucket != d.bucket,
+            "bucket_since": d.bucket_since,
             "is_control": d.is_control,
             "action": "hold_control" if d.is_control else f"push_{d.bucket.value}",
             "rule_id": d.rule_id,
+            "reason": d.reason,
             "policy": d.policy,
         })
     return rows
@@ -76,7 +85,7 @@ def segment_summary(decisions: list[Decision]) -> list[dict]:
     segs: dict[str, dict] = {}
     for d in decisions:
         s = segs.setdefault(d.segment, {
-            "segment": d.segment, "bucket": d.bucket.value, "rule_id": d.rule_id,
+            "segment": d.segment, "bucket": d.bucket.value, "rule_id": d.rule_id, "reason": d.reason,
             "accounts": 0, "treatment": 0, "control": 0, "avg_intent": 0.0,
         })
         s["accounts"] += 1
@@ -119,8 +128,9 @@ def audience_csv(decisions: list[Decision], bucket: Bucket) -> str:
     return _csv(rows, COMPANY_LIST_HEADERS)
 
 
-def write_outputs(writer: Writer, decisions: list[Decision], run_date: str, report_html: str) -> dict[str, str]:
-    rows = decision_rows(decisions, run_date)
+def write_outputs(writer: Writer, decisions: list[Decision], run_date: str, report_html: str,
+                  run_id: str = "") -> dict[str, str]:
+    rows = decision_rows(decisions, run_date, run_id)
     summary = segment_summary(decisions)
     base = f"run_date={run_date}"
     paths = {
@@ -131,25 +141,3 @@ def write_outputs(writer: Writer, decisions: list[Decision], run_date: str, repo
     for b in Bucket:
         paths[f"audience_{b.value}"] = writer.write(f"{base}/audiences/{b.value}.csv", audience_csv(decisions, b), "text/csv")
     return paths
-
-
-def write_bigquery(dataset: str, decisions: list[Decision], raw: dict[str, list[dict]] | None, run_date: str) -> None:
-    """Append to <dataset>.decision_log, and to <dataset>.raw_engagement_snapshots when raw is given (tables are auto-created)."""
-    from google.cloud import bigquery  # optional dependency, only on GCP
-
-    from .source import company_key
-
-    client = bigquery.Client()
-    cfg = bigquery.LoadJobConfig(
-        write_disposition="WRITE_APPEND",
-        autodetect=True,
-        schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION],
-    )
-    snapshots = [
-        {"ingestion_date": run_date, "lookback_window": w, "company_key": company_key(r), **r}
-        for w, rows in (raw or {}).items() for r in rows
-    ]
-    for table, rows in (("decision_log", decision_rows(decisions, run_date)), ("raw_engagement_snapshots", snapshots)):
-        if rows:
-            client.load_table_from_json(rows, f"{dataset}.{table}", job_config=cfg).result()
-            log.info("BigQuery %s.%s: +%d rows", dataset, table, len(rows))

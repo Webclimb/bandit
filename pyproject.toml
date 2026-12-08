@@ -3,10 +3,10 @@ name = "bandit-orchestrator"
 version = "0.1.0"
 description = "V1 LinkedIn ABM orchestration: segment Company Intelligence accounts into funnel buckets"
 requires-python = ">=3.12"
-dependencies = ["requests>=2.31"]
+dependencies = ["requests>=2.31", "google-cloud-bigquery>=3.25"]
 
 [project.optional-dependencies]
-gcp = ["google-cloud-storage>=2.16", "google-cloud-bigquery>=3.25"]
+gcs = ["google-cloud-storage>=2.16"]
 dev = ["pytest>=8"]
 
 [tool.pytest.ini_options]

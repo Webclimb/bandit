@@ -99,3 +99,6 @@ class Decision:
     is_control: bool
     rule_id: str
     policy: str
+    reason: str = ""  # human-readable why, from the rule that fired
+    previous_bucket: Bucket | None = None  # from the CDP accounts table, when available
+    bucket_since: str | None = None  # ISO date the account entered its current bucket

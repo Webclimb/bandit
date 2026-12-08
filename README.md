@@ -40,7 +40,47 @@ Marketing can change which segment goes where by editing `config/funnel_rules.js
 - `segments.json`: segment → bucket summary.
 - `audiences/{awareness,mid_funnel,lower_funnel}.csv`: company lists in LinkedIn's company-list upload format, control accounts excluded, highest intent first. Upload these to the three matched audiences in Campaign Manager.
 - `report.html`: self-contained run report in the Holotable design (dark, with a light toggle).
-- Optional BigQuery: appends to `decision_log` when `BQ_DATASET` is set, plus `raw_engagement_snapshots` when the source is the API (with `SOURCE=bigquery` the snapshots already exist). Tables are auto-created.
+- **The BigQuery CDP** (below): the record of every run, every decision and why.
+
+## BigQuery CDP: what we did and why
+
+Every run with real data reads from and writes to a BigQuery dataset (`CDP_DATASET`) that acts as our
+own CDP and audit trail. Tables are created on the first run (`bandit_orchestrator/cdp.py` holds the schemas).
+
+| Table | Grain | What it holds |
+| --- | --- | --- |
+| `runs` | one row per run | run id and date, status and error, source and snapshot dates read, the full rules JSON and its hash, policy, control settings, code version, who ran it, counts per bucket, how many accounts changed bucket |
+| `decision_log` | account × run | firmographics, features (size band, tier, momentum, velocity, hand-raises, intent score), the per-window metrics used, segment, bucket, **previous bucket**, **bucket since**, control flag, action, rule id and **reason in words** |
+| `segments` | segment × run | bucket, rule, reason, account counts |
+| `accounts` | one row per company | the current profile: firmographics, current segment and bucket, `bucket_since`, control flag, first and last seen. Updated with a MERGE after each run |
+| `raw_engagement_snapshots` | account × window × run | only for `SOURCE=linkedin`; the BigQuery source already keeps its snapshots |
+
+**Read before deciding:** each run reads `accounts` first, so every decision records the account's
+previous bucket and how long it has been there. That is the basis for a minimum dwell period later.
+
+**Write order:** `decision_log` and `segments` first, then the `accounts` MERGE, then the `runs` row,
+so a run listed as `succeeded` is complete. A run that fails still writes a `runs` row with
+`status = failed` and the error.
+
+History tables are partitioned by `run_date` and clustered by bucket and company, so per-run and per-account queries stay cheap.
+
+Example questions:
+
+```sql
+-- Why is this account in its bucket, and since when?
+SELECT run_date, segment, bucket, previous_bucket, bucket_since, rule_id, reason, is_control
+FROM `my-proj.bandit_cdp.decision_log`
+WHERE company_key = 'linkedin.com/company/acme' ORDER BY run_date DESC;
+
+-- Which accounts moved bucket this week?
+SELECT company_name, previous_bucket, bucket, reason
+FROM `my-proj.bandit_cdp.decision_log`
+WHERE run_id = (SELECT run_id FROM `my-proj.bandit_cdp.runs` WHERE status = 'succeeded' ORDER BY started_at DESC LIMIT 1)
+  AND bucket_changed;
+
+-- What rules were in force on a given run?
+SELECT run_id, rules_sha256, rules_json FROM `my-proj.bandit_cdp.runs` WHERE run_date = '2026-12-14';
+```
 
 ## Run locally
 
@@ -51,12 +91,20 @@ open out/run_date=*/report.html
 pytest
 ```
 
-Against the BigQuery snapshot table (uses your gcloud application-default credentials):
+The fixture run writes files only, unless you set `CDP_DATASET`.
+
+Against the real data, running on your machine: sign in once with
+`gcloud auth application-default login`, copy `.env.example` to `.env`, fill in the table and dataset
+names, then:
 
 ```bash
-SOURCE=bigquery BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
-LINKEDIN_AD_ACCOUNT_ID=123456 python -m bandit_orchestrator.main
+python -m bandit_orchestrator.main
 ```
+
+The `.env` file is read automatically (values already in your environment win). With real data the
+CDP is on by default; the run stops with a clear message if `CDP_DATASET` is missing, unless you set
+`CDP_ENABLED=false`. Your Google account needs BigQuery Data Viewer on the snapshot table, BigQuery Data
+Editor on the CDP dataset (or the right to create it) and BigQuery Job User on the project.
 
 `SOURCE=bigquery` takes, for each lookback window, the rows from the latest `snapshot_date`
 (one per company, newest `_ingested_at`). By default it keeps only account-wide rows, where
@@ -84,7 +132,11 @@ SOURCE=linkedin LINKEDIN_AD_ACCOUNT_ID=123456 LINKEDIN_ACCESS_TOKEN=... python -
 | `LINKEDIN_API_VERSION` | `202606` | `companySize`, `industry`, `countryCode` need 202606+ |
 | `LOOKBACK_WINDOWS` | `LAST_7_DAYS,LAST_30_DAYS,LAST_90_DAYS` | Must include 7D and 30D |
 | `OUTPUT_DIR` | `./out` | Local path or `gs://bucket/prefix` |
-| `BQ_DATASET` | – | `project.dataset` for `decision_log`; unset skips BigQuery writes |
+| `CDP_DATASET` | – | `project.dataset` for the CDP tables; created if missing (`BQ_DATASET` also accepted) |
+| `CDP_LOCATION` | `US` | Location used when creating the dataset |
+| `CDP_ENABLED` | on for `bigquery` / `linkedin`, off for `fixture` | `false` to skip the CDP |
+| `RUN_BY` | OS user | Recorded on `runs.run_by` |
+| `GIT_SHA` | `git rev-parse` | Recorded on `runs.code_version` |
 | `CONTROL_PCT` | `0.15` | Share of accounts held out |
 | `CONTROL_SALT` | `bandit-v1` | Change only to reshuffle the holdout |
 | `POLICY` | `rules` | `thompson` enables the bandit hook (see below) |
@@ -109,7 +161,7 @@ A Cloud Function would only win for a tiny, event-triggered step, which this is 
 ```bash
 PROJECT_ID=my-proj REGION=us-central1 OUTPUT_BUCKET=gs://my-bucket/bandit \
 LINKEDIN_AD_ACCOUNT_ID=123456 BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
-BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
+CDP_DATASET=my-proj.bandit_cdp ./deploy/deploy.sh
 ```
 
 Builds from source, deploys the `bandit-orchestrator` job reading the snapshot table (or, with
@@ -128,7 +180,7 @@ no outcomes yet; V2 reads demo requests and document downloads per segment from 
 - **Pushing to LinkedIn audiences through the API.** V1 writes upload-ready company lists; the next step
   is to sync them to three existing DMP segments through the Matched Audiences API (add and remove),
   with a minimum dwell period so accounts don't churn before ads can work.
-- **Outcomes and the live bandit**: join CRM demo requests and LinkedIn conversions to `decision_log`.
+- **Outcomes and the live bandit**: join CRM demo requests and LinkedIn conversions to `decision_log` in the CDP.
 - **Industry names**: `industry` is kept as a URN; map it to names if segments should split by industry.
 - Neither the API nor the snapshot table has a company id, so accounts are keyed by LinkedIn page URL, then website domain, then name.
 - The Company Intelligence API is a private LinkedIn API; the ad account needs access to it.
