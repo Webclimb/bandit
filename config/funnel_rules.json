@@ -1,0 +1,13 @@
+{
+  "_comment": "Segment -> funnel bucket rules. First match wins. Each 'when' field is a list of allowed values; a missing field matches anything. Fields: tier (COLD, WARM, HOT, HAND_RAISER), momentum (SURGING, STEADY, COOLING), size_band (SMB, MID, ENT, UNKNOWN). Buckets: awareness, mid_funnel, lower_funnel.",
+  "default_bucket": "awareness",
+  "rules": [
+    {"id": "hand-raiser-demo",   "when": {"tier": ["HAND_RAISER"]},                                     "bucket": "lower_funnel", "why": "Already raised a hand (lead or conversion): show the demo ad."},
+    {"id": "hot-active-demo",    "when": {"tier": ["HOT"], "momentum": ["SURGING", "STEADY"]},          "bucket": "lower_funnel", "why": "High engagement that is holding or rising."},
+    {"id": "hot-cooling-proof",  "when": {"tier": ["HOT"], "momentum": ["COOLING"]},                    "bucket": "mid_funnel",   "why": "Was hot but cooling: re-engage with a case study."},
+    {"id": "warm-surge-ent-demo","when": {"tier": ["WARM"], "momentum": ["SURGING"], "size_band": ["ENT"]}, "bucket": "lower_funnel", "why": "Enterprise account ramping fast: worth a demo ask."},
+    {"id": "warm-proof",         "when": {"tier": ["WARM"]},                                            "bucket": "mid_funnel",   "why": "Medium engagement: offer the case study / document."},
+    {"id": "cold-surge-proof",   "when": {"tier": ["COLD"], "momentum": ["SURGING"]},                   "bucket": "mid_funnel",   "why": "Low base but spiking this week."},
+    {"id": "cold-awareness",     "when": {"tier": ["COLD"]},                                            "bucket": "awareness",    "why": "Little or no engagement yet."}
+  ]
+}

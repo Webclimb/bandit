@@ -1,0 +1,76 @@
+"""Run settings, read from environment variables (Cloud Run Job env / Secret Manager mounts)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from .models import WINDOWS
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_DIR = PACKAGE_DIR.parent
+
+
+def _bool(value: str | None, default: bool) -> bool:
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    source: str  # "linkedin" | "fixture"
+    fixture_path: Path
+    ad_account_id: str | None
+    access_token: str | None
+    api_version: str
+    windows: tuple[str, ...]
+    rules_path: Path
+    output_dir: str  # local path or gs://bucket/prefix
+    bq_dataset: str | None  # "project.dataset"; unset = skip BigQuery
+    control_pct: float
+    control_salt: str
+    policy: str  # "rules" | "thompson"
+    run_date: dt.date
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
+        e = dict(os.environ if env is None else env)
+        windows = tuple(
+            w.strip().upper() for w in e.get("LOOKBACK_WINDOWS", "LAST_7_DAYS,LAST_30_DAYS,LAST_90_DAYS").split(",") if w.strip()
+        )
+        bad = [w for w in windows if w not in WINDOWS]
+        if bad:
+            raise ValueError(f"Unknown LOOKBACK_WINDOWS {bad}; allowed: {WINDOWS}")
+        run_date = dt.date.fromisoformat(e["RUN_DATE"]) if e.get("RUN_DATE") else dt.date.today()
+        settings = cls(
+            source=e.get("SOURCE", "fixture").lower(),
+            fixture_path=Path(e.get("FIXTURE_PATH", REPO_DIR / "fixtures" / "sample_company_intelligence.json")),
+            ad_account_id=e.get("LINKEDIN_AD_ACCOUNT_ID") or None,
+            access_token=e.get("LINKEDIN_ACCESS_TOKEN") or None,
+            api_version=e.get("LINKEDIN_API_VERSION", "202606"),
+            windows=windows,
+            rules_path=Path(e.get("FUNNEL_RULES_PATH", REPO_DIR / "config" / "funnel_rules.json")),
+            output_dir=e.get("OUTPUT_DIR", str(REPO_DIR / "out")),
+            bq_dataset=e.get("BQ_DATASET") or None,
+            control_pct=float(e.get("CONTROL_PCT", "0.15")),
+            control_salt=e.get("CONTROL_SALT", "bandit-v1"),
+            policy=e.get("POLICY", "rules").lower(),
+            run_date=run_date,
+        )
+        settings.validate()
+        return settings
+
+    def validate(self) -> None:
+        if self.source not in {"linkedin", "fixture"}:
+            raise ValueError("SOURCE must be 'linkedin' or 'fixture'")
+        if self.source == "linkedin" and not (self.ad_account_id and self.access_token):
+            raise ValueError("SOURCE=linkedin needs LINKEDIN_AD_ACCOUNT_ID and LINKEDIN_ACCESS_TOKEN")
+        if not 0 <= self.control_pct < 1:
+            raise ValueError("CONTROL_PCT must be in [0, 1)")
+        if self.policy not in {"rules", "thompson"}:
+            raise ValueError("POLICY must be 'rules' or 'thompson'")
+        if "LAST_7_DAYS" not in self.windows or "LAST_30_DAYS" not in self.windows:
+            raise ValueError("LOOKBACK_WINDOWS must include LAST_7_DAYS and LAST_30_DAYS (momentum needs both)")
