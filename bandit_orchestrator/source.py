@@ -1,4 +1,4 @@
-"""Pull account rows from the LinkedIn Company Intelligence API (or a local fixture).
+"""Pull account rows from the Company Intelligence BigQuery snapshot table, the API, or a local fixture.
 
 API: GET https://api.linkedin.com/rest/accountIntelligence?q=account
 Docs: https://learn.microsoft.com/en-us/linkedin/marketing/account-intel/account-intel-api
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Iterable
@@ -15,7 +16,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 
-from .models import METRIC_FIELDS, Account, WindowStats
+from .models import METRIC_FIELDS, WINDOWS, Account, WindowStats
 
 log = logging.getLogger(__name__)
 
@@ -114,3 +115,78 @@ def merge_windows(raw: dict[str, list[dict]]) -> list[Account]:
                 metrics={f: float(row.get(f) or 0) for f in METRIC_FIELDS},
             )
     return sorted(accounts.values(), key=lambda a: a.key)
+
+
+# --- BigQuery source -------------------------------------------------------------------------
+# Reads the existing Company Intelligence snapshot table (schema: COMPANIES_INTELLIGENCE_ACCOUNT_PROD),
+# which already stores the API fields plus report_type, account_id, lookback_window, campaign_id,
+# campaign_group_id, ad_set_id, ad_segments_queried, snapshot_date and _ingested_at.
+
+_TABLE_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_$-]+$")
+SCOPE_COLUMNS = ("campaign_id", "campaign_group_id", "ad_set_id", "ad_segments_queried")
+
+
+def normalize_window(value) -> str | None:
+    """Accept LAST_30_DAYS, 30, '30d', 'last 30 days' and map to the API enum."""
+    if value is None:
+        return None
+    digits = re.findall(r"\d+", str(value))
+    if not digits:
+        return None
+    window = f"LAST_{int(digits[0])}_DAYS"
+    return window if window in WINDOWS else None
+
+
+def bigquery_sql(table: str, account_id: str | None, report_type: str | None, account_level_only: bool) -> str:
+    if not _TABLE_RE.match(table):
+        raise ValueError(f"BQ_SOURCE_TABLE must be project.dataset.table, got {table!r}")
+    filters = ["TRUE"]
+    if account_id:
+        filters.append("account_id = @account_id")
+    if report_type:
+        filters.append("report_type = @report_type")
+    if account_level_only:
+        # Account-wide rows only: a row scoped to a campaign, group, ad set or segment would double count.
+        filters += [f"NULLIF({c}, '') IS NULL" for c in SCOPE_COLUMNS]
+    where = " AND ".join(filters)
+    return f"""
+WITH scoped AS (SELECT * FROM `{table}` WHERE {where}),
+latest AS (SELECT lookback_window, MAX(snapshot_date) AS snapshot_date FROM scoped GROUP BY lookback_window)
+SELECT s.* FROM scoped s
+JOIN latest l USING (lookback_window, snapshot_date)
+WHERE TRUE
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY s.lookback_window, COALESCE(s.companyPageUrl, s.companyWebsite, s.companyName)
+  ORDER BY s._ingested_at DESC) = 1
+"""
+
+
+def load_bigquery(table: str, windows: Iterable[str], account_id: str | None = None,
+                  report_type: str | None = None, account_level_only: bool = True, client=None) -> dict[str, list[dict]]:
+    """Latest snapshot per lookback window from the snapshot table, grouped like the API output."""
+    from google.cloud import bigquery  # optional dependency, only on GCP
+
+    client = client or bigquery.Client()
+    params = []
+    if account_id:
+        params.append(bigquery.ScalarQueryParameter("account_id", "STRING", account_id))
+    if report_type:
+        params.append(bigquery.ScalarQueryParameter("report_type", "STRING", report_type))
+    sql = bigquery_sql(table, account_id, report_type, account_level_only)
+    rows = client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+    wanted = set(windows)
+    out: dict[str, list[dict]] = {w: [] for w in windows}
+    skipped: dict[str, int] = {}
+    for r in rows:
+        r = dict(r)
+        w = normalize_window(r.get("lookback_window"))
+        if w in wanted:
+            out[w].append(r)
+        else:
+            key = str(r.get("lookback_window"))
+            skipped[key] = skipped.get(key, 0) + 1
+    for w, rs in out.items():
+        log.info("%s: %d companies (snapshot %s)", w, len(rs), rs[0].get("snapshot_date") if rs else "none")
+    if skipped:
+        log.info("ignored rows from other windows: %s", skipped)
+    return out

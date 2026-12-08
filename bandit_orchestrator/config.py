@@ -21,7 +21,7 @@ def _bool(value: str | None, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Settings:
-    source: str  # "linkedin" | "fixture"
+    source: str  # "bigquery" | "linkedin" | "fixture"
     fixture_path: Path
     ad_account_id: str | None
     access_token: str | None
@@ -29,7 +29,10 @@ class Settings:
     windows: tuple[str, ...]
     rules_path: Path
     output_dir: str  # local path or gs://bucket/prefix
-    bq_dataset: str | None  # "project.dataset"; unset = skip BigQuery
+    bq_source_table: str | None  # project.dataset.table with Company Intelligence snapshots
+    bq_report_type: str | None  # optional filter on report_type
+    bq_account_level_only: bool  # drop rows scoped to a campaign / group / ad set / segment
+    bq_dataset: str | None  # "project.dataset" for decision_log; unset = skip BigQuery writes
     control_pct: float
     control_salt: str
     policy: str  # "rules" | "thompson"
@@ -54,6 +57,9 @@ class Settings:
             windows=windows,
             rules_path=Path(e.get("FUNNEL_RULES_PATH", REPO_DIR / "config" / "funnel_rules.json")),
             output_dir=e.get("OUTPUT_DIR", str(REPO_DIR / "out")),
+            bq_source_table=e.get("BQ_SOURCE_TABLE") or None,
+            bq_report_type=e.get("BQ_REPORT_TYPE") or None,
+            bq_account_level_only=_bool(e.get("BQ_ACCOUNT_LEVEL_ONLY"), True),
             bq_dataset=e.get("BQ_DATASET") or None,
             control_pct=float(e.get("CONTROL_PCT", "0.15")),
             control_salt=e.get("CONTROL_SALT", "bandit-v1"),
@@ -64,8 +70,10 @@ class Settings:
         return settings
 
     def validate(self) -> None:
-        if self.source not in {"linkedin", "fixture"}:
-            raise ValueError("SOURCE must be 'linkedin' or 'fixture'")
+        if self.source not in {"bigquery", "linkedin", "fixture"}:
+            raise ValueError("SOURCE must be 'bigquery', 'linkedin' or 'fixture'")
+        if self.source == "bigquery" and not self.bq_source_table:
+            raise ValueError("SOURCE=bigquery needs BQ_SOURCE_TABLE (project.dataset.table)")
         if self.source == "linkedin" and not (self.ad_account_id and self.access_token):
             raise ValueError("SOURCE=linkedin needs LINKEDIN_AD_ACCOUNT_ID and LINKEDIN_ACCESS_TOKEN")
         if not 0 <= self.control_pct < 1:
