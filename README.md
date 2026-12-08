@@ -114,7 +114,7 @@ BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
 
 Builds from source, deploys the `bandit-orchestrator` job reading the snapshot table (or, with
 `SOURCE=linkedin`, calling the API with the token from the `linkedin-access-token` secret), and creates
-a weekly Cloud Scheduler trigger: Mondays at 12:00 (`America/Toronto`), after the weekly LinkedIn pull lands in the snapshot table. Override with `SCHEDULE` and `TZ_NAME` if the pull finishes later. One-time IAM and
+a daily Cloud Scheduler trigger. Schedule it after the job that loads the snapshot table. One-time IAM and
 secret setup is listed at the top of the script.
 
 ## Bandit hook
