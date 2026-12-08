@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the orchestrator as a Cloud Run Job and schedule it daily.
+# Deploy the orchestrator as a Cloud Run Job and schedule it weekly, after the Monday LinkedIn pull.
 # Usage: PROJECT_ID=my-proj REGION=us-central1 OUTPUT_BUCKET=gs://my-bucket/bandit \
 #        LINKEDIN_AD_ACCOUNT_ID=123 BQ_SOURCE_TABLE=my-proj.linkedin.COMPANIES_INTELLIGENCE_ACCOUNT_PROD \
 #        BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
@@ -10,7 +10,9 @@ set -euo pipefail
 : "${PROJECT_ID:?}" "${REGION:=us-central1}" "${OUTPUT_BUCKET:?}" "${LINKEDIN_AD_ACCOUNT_ID:?}"
 JOB="${JOB:-bandit-orchestrator}"
 SA="${SA:-bandit-orchestrator@${PROJECT_ID}.iam.gserviceaccount.com}"
-SCHEDULE="${SCHEDULE:-0 6 * * *}"   # daily 06:00
+# The Company Intelligence snapshot is pulled weekly on Mondays, so run once a week after it lands.
+# Default Monday 12:00; set SCHEDULE to a later time if the pull finishes after that.
+SCHEDULE="${SCHEDULE:-0 12 * * 1}"
 TZ_NAME="${TZ_NAME:-America/Toronto}"
 SOURCE="${SOURCE:-bigquery}"
 
@@ -43,12 +45,12 @@ gcloud run jobs deploy "$JOB" \
   --tasks 1 --max-retries 1 --task-timeout 30m --memory 1Gi
 
 URI="https://run.googleapis.com/v2/projects/${PROJECT_ID}/locations/${REGION}/jobs/${JOB}:run"
-if gcloud scheduler jobs describe "${JOB}-daily" --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1; then
-  gcloud scheduler jobs update http "${JOB}-daily" --project "$PROJECT_ID" --location "$REGION" \
+if gcloud scheduler jobs describe "${JOB}-weekly" --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1; then
+  gcloud scheduler jobs update http "${JOB}-weekly" --project "$PROJECT_ID" --location "$REGION" \
     --schedule "$SCHEDULE" --time-zone "$TZ_NAME" --uri "$URI" --http-method POST \
     --oauth-service-account-email "$SA"
 else
-  gcloud scheduler jobs create http "${JOB}-daily" --project "$PROJECT_ID" --location "$REGION" \
+  gcloud scheduler jobs create http "${JOB}-weekly" --project "$PROJECT_ID" --location "$REGION" \
     --schedule "$SCHEDULE" --time-zone "$TZ_NAME" --uri "$URI" --http-method POST \
     --oauth-service-account-email "$SA"
 fi

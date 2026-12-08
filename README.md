@@ -11,7 +11,7 @@ of three funnel buckets:
 | `mid_funnel` | Case study / document offer | Warm accounts, hot accounts that are cooling, cold accounts spiking this week |
 | `lower_funnel` | "Watch a demo" ad | Hand-raisers (leads, conversions), hot accounts holding or rising, enterprise accounts ramping fast |
 
-A deterministic 15% **control holdout** is never moved, so lift can be measured against it later.
+The job runs **weekly on Mondays**, after the LinkedIn data is pulled. A deterministic 15% **control holdout** is never moved, so lift can be measured against it later.
 
 ## How it works
 
@@ -114,7 +114,7 @@ BQ_DATASET=my-proj.bandit ./deploy/deploy.sh
 
 Builds from source, deploys the `bandit-orchestrator` job reading the snapshot table (or, with
 `SOURCE=linkedin`, calling the API with the token from the `linkedin-access-token` secret), and creates
-a daily Cloud Scheduler trigger. Schedule it after the job that loads the snapshot table. One-time IAM and
+a weekly Cloud Scheduler trigger: Mondays at 12:00 (`America/Toronto`), after the weekly LinkedIn pull lands in the snapshot table. Override with `SCHEDULE` and `TZ_NAME` if the pull finishes later. One-time IAM and
 secret setup is listed at the top of the script.
 
 ## Bandit hook
